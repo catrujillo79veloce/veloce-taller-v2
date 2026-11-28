@@ -1,4 +1,4 @@
-const CACHE='veloce-taller-v23';
+const CACHE='veloce-taller-v24';
 const ASSETS=['./','./index.html','./styles.css','./app.js','./manifest.json','./config.js','./db.js','./auth.js'];
 
 self.addEventListener('install',e=>{

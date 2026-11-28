@@ -105,48 +105,74 @@ function adaptConsignacion(row){
 
 // ===== Cargar todo =====
 
-async function dbLoadAll(){
-  const [clRes, bcRes, ordRes, rpRes, chkRes, setRes, consRes] = await Promise.all([
-    sb.from('clientes').select('*'),
-    sb.from('bicicletas').select('*'),
-    sb.from('ordenes').select('*').order('created_at', { ascending: false }),
-    sb.from('repuestos').select('*'),
-    sb.from('checklist').select('*'),
-    sb.from('settings').select('*'),
-    sb.from('consignaciones').select('*').order('created_at', { ascending: false })
-  ]);
-  const errors = [clRes.error, bcRes.error, ordRes.error, rpRes.error, chkRes.error, setRes.error, consRes.error].filter(Boolean);
-  if(errors.length) throw new Error('Error cargando datos: ' + errors.map(e => e.message).join('; '));
+// Supabase (PostgREST) devuelve como máximo 1000 filas por consulta y corta el resto SIN avisar.
+// Por eso ninguna tabla se pide "de una": se pagina por su clave hasta traerla completa.
+// (Con más de 1000 repuestos, las órdenes más nuevas aparecían sin ítems y en $0.)
+async function dbFetchAll(table, cols = '*', key = 'id'){
+  const rows = [];
+  let last = null;
+  for(;;){
+    let q = sb.from(table).select(cols, { count: 'exact' }).order(key, { ascending: true });
+    if(last !== null) q = q.gt(key, last);
+    const { data, error, count } = await q;
+    if(error) throw new Error(table + ': ' + error.message);
+    const page = data || [];
+    rows.push(...page);
+    // count = filas que faltaban por traer al hacer esta consulta
+    if(!page.length || (count != null && page.length >= count)) break;
+    last = page[page.length - 1][key];
+  }
+  return rows;
+}
 
-  const cliByUuid = new Map((clRes.data||[]).map(c => [c.id, c]));
+const dbTs = r => (r.created_at && Date.parse(r.created_at)) || 0;
+const dbMasAntiguoPrimero = (a, b) => dbTs(a) - dbTs(b);
+const dbMasNuevoPrimero = (a, b) => dbTs(b) - dbTs(a);
+
+async function dbLoadAll(){
+  let clRows, bcRows, ordRows, setRows, consRows;
+  try {
+    // Los repuestos y el checklist vienen anidados dentro de cada orden: así el tope de filas
+    // se aplica por orden y no al total de repuestos del taller.
+    [clRows, bcRows, ordRows, setRows, consRows] = await Promise.all([
+      dbFetchAll('clientes'),
+      dbFetchAll('bicicletas'),
+      dbFetchAll('ordenes', '*, repuestos(*), checklist(*)'),
+      dbFetchAll('settings', '*', 'key'),
+      dbFetchAll('consignaciones')
+    ]);
+  } catch(err) {
+    throw new Error('Error cargando datos: ' + err.message);
+  }
+  clRows.sort(dbMasAntiguoPrimero);
+  bcRows.sort(dbMasAntiguoPrimero);
+  ordRows.sort((a, b) => dbMasNuevoPrimero(a, b) || b.id - a.id);
+  consRows.sort((a, b) => dbMasNuevoPrimero(a, b) || b.id - a.id);
+
+  const cliByUuid = new Map(clRows.map(c => [c.id, c]));
   const biciByCliente = new Map();
   const biciByUuid = new Map();
-  (bcRes.data||[]).forEach(b => {
+  bcRows.forEach(b => {
     biciByUuid.set(b.id, b);
     if(!biciByCliente.has(b.cliente_id)) biciByCliente.set(b.cliente_id, []);
     biciByCliente.get(b.cliente_id).push(b);
   });
-  const rpByOrden = new Map();
-  (rpRes.data||[]).forEach(r => {
-    if(!rpByOrden.has(r.orden_id)) rpByOrden.set(r.orden_id, []);
-    rpByOrden.get(r.orden_id).push(r);
-  });
-  const chkByOrden = new Map((chkRes.data||[]).map(c => [c.orden_id, c]));
 
-  const clientes = (clRes.data||[]).map(c => adaptCliente(c, biciByCliente.get(c.id)));
-  const ordenes = (ordRes.data||[]).map(o => adaptOrden(
+  const clientes = clRows.map(c => adaptCliente(c, biciByCliente.get(c.id)));
+  const ordenes = ordRows.map(o => adaptOrden(
     o,
     cliByUuid.get(o.cliente_id),
     biciByUuid.get(o.bicicleta_id),
-    rpByOrden.get(o.id),
-    chkByOrden.get(o.id)
+    o.repuestos,
+    // checklist es 1 a 1 con la orden: puede llegar como objeto o como lista de un elemento
+    Array.isArray(o.checklist) ? o.checklist[0] : o.checklist
   ));
   const settingsMap = {};
-  (setRes.data||[]).forEach(s => { settingsMap[s.key] = s.value; });
+  setRows.forEach(s => { settingsMap[s.key] = s.value; });
   const mecanicos = settingsMap.mecanicos || ['Carlos','Andrés','Juan'];
   const googleReviewUrl = settingsMap.google_review_url || '';
   const nextId = ordenes.reduce((m,o)=>Math.max(m,o.id),1000) + 1;
-  const consignaciones = (consRes.data||[]).map(adaptConsignacion);
+  const consignaciones = consRows.map(adaptConsignacion);
 
   return { clientes, ordenes, mecanicos, googleReviewUrl, nextId, consignaciones };
 }
@@ -301,17 +327,20 @@ async function dbUpdateChecklist(oid, field, value){
 // ===== Reparaciones (repuestos) =====
 
 async function dbSetReparaciones(oid, reparaciones){
-  await sb.from('repuestos').delete().eq('orden_id', oid);
-  if(reparaciones && reparaciones.length){
-    const rows = reparaciones
-      .filter(r => r.desc || r.precio || r.codigo)
-      .map(r => ({
-        orden_id: oid,
-        descripcion: r.desc || '',
-        precio: parseFloat(r.precio) || 0,
-        codigo: r.codigo || null
-      }));
-    if(rows.length) await sb.from('repuestos').insert(rows);
+  const rows = (reparaciones || [])
+    .filter(r => r.desc || r.precio || r.codigo)
+    .map(r => ({
+      orden_id: oid,
+      descripcion: r.desc || '',
+      precio: parseFloat(r.precio) || 0,
+      codigo: r.codigo || null
+    }));
+  // Si algo falla hay que avisar: antes el error se tragaba y la app decía "Orden guardada".
+  const { error: delErr } = await sb.from('repuestos').delete().eq('orden_id', oid);
+  if(delErr) throw delErr;
+  if(rows.length){
+    const { error: insErr } = await sb.from('repuestos').insert(rows);
+    if(insErr) throw insErr;
   }
 }
 
